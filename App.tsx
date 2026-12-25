@@ -182,6 +182,7 @@ const App: React.FC = () => {
   if (!cloudRequestsRef.current) cloudRequestsRef.current = createCloudRequestPool();
   const ipCacheAtRef = useRef(0);
   const historyCacheRef = useRef<Record<number, KillRecord[]>>({});
+  const historyLoadedAtRef = useRef(0);
   const cloudEpochRef = useRef(0);
   useEffect(() => {
     cloudEpochRef.current += 1;
@@ -243,7 +244,7 @@ const App: React.FC = () => {
 
   // 取得使用者 IP 的輔助函式
   const fetchUserIp = async (): Promise<string> => {
-    if (isValidIp(userIpRef.current) && Date.now() - ipCacheAtRef.current < 60000)
+    if (isValidIp(userIpRef.current) && Date.now() - ipCacheAtRef.current < 1800000)
       return userIpRef.current;
     try {
       return await cloudRequestsRef.current!.run("client-ip", async (signal) => {
@@ -472,36 +473,36 @@ const App: React.FC = () => {
     };
   }, [isAudioUnlocked, unlockAudio]);
 
-  // ── Presence ──────────────────────────────────────────────────────────────
+  // ── Presence (Realtime in-memory Presence: zero DB writes / zero WAL / zero Disk IO) ──
   useEffect(() => {
     if (!isEntered || !userId) return;
+    let active = true;
+    let trackedIp = isValidIp(userIpRef.current) ? userIpRef.current : "";
 
-    const updatePresence = async () => {
-      if (document.visibilityState !== "visible") return;
-      const epoch = cloudEpochRef.current;
-      await cloudRequestsRef.current!.run("presence-heartbeat", async (signal) => {
-
-      const detectedIp = await fetchUserIp();
-      if (signal.aborted || epoch !== cloudEpochRef.current) return;
-
-      try {
-        await supabase.from("presence").upsert({
-          user_id: userId,
-          name: userId,
-          ip_address: detectedIp,
-          last_seen: new Date().toISOString(),
-        }).abortSignal(signal);
-      } catch (e) {}
-      }, 15000).catch(() => {});
-    };
-
-    updatePresence();
-    const interval = setInterval(updatePresence, 60000);
-
-    const applyPresenceFilter = () => {
-      const threshold = Date.now() - 150000;
-      const names = Object.values(presenceDataRef.current)
-        .filter((p) => p.lastSeen > threshold)
+    const syncPresenceState = () => {
+      const state = presenceChannel.presenceState<{
+        user_id?: string;
+        name?: string;
+        ip_address?: string;
+        online_at?: string;
+      }>();
+      const map: Record<
+        string,
+        { name: string; lastSeen: number; ipAddress?: string }
+      > = {};
+      const nowMs = Date.now();
+      Object.entries(state).forEach(([key, metas]) => {
+        const latest = Array.isArray(metas) ? metas[metas.length - 1] : undefined;
+        const id = latest?.user_id || latest?.name || key;
+        if (!id) return;
+        map[id] = {
+          name: latest?.name || id,
+          ipAddress: latest?.ip_address || undefined,
+          lastSeen: nowMs,
+        };
+      });
+      presenceDataRef.current = map;
+      const names = Object.values(map)
         .map((p) => p.name)
         .filter(Boolean)
         .sort((a, b) => {
@@ -515,58 +516,39 @@ const App: React.FC = () => {
       setOnlineCount(names.length);
     };
 
-    supabase
-      .from("presence")
-      .select("*")
-      .gt("last_seen", new Date(Date.now() - 300000).toISOString())
-      .abortSignal(AbortSignal.timeout(12000))
-      .then(({ data }) => {
-        if (data) {
-          const map: Record<
-            string,
-            { name: string; lastSeen: number; ipAddress?: string }
-          > = {};
-          data.forEach((row) => {
-            map[row.user_id] = {
-              name: row.name,
-              ipAddress: row.ip_address,
-              lastSeen: new Date(row.last_seen).getTime(),
-            };
-          });
-          presenceDataRef.current = map;
-          applyPresenceFilter();
+    const trackSelf = async (ip?: string) => {
+      if (!active) return;
+      try {
+        await presenceChannel.track({
+          user_id: userId,
+          name: userId,
+          ip_address: ip || trackedIp || "偵測不到IP位置",
+          online_at: new Date().toISOString(),
+        });
+      } catch (_) {}
+    };
+
+    const presenceChannel = supabase
+      .channel("online_presence", {
+        config: { presence: { key: userId } },
+      })
+      .on("presence", { event: "sync" }, syncPresenceState)
+      .on("presence", { event: "join" }, syncPresenceState)
+      .on("presence", { event: "leave" }, syncPresenceState)
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED" && active) {
+          await trackSelf(trackedIp);
+          const detectedIp = await fetchUserIp();
+          if (active && isValidIp(detectedIp) && detectedIp !== trackedIp) {
+            trackedIp = detectedIp;
+            await trackSelf(detectedIp);
+          }
         }
       });
 
-    const presenceChannel = supabase
-      .channel("presence_realtime")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "presence" },
-        (payload) => {
-          if (payload.eventType === "DELETE") {
-            const old = payload.old as any;
-            if (old?.user_id) delete presenceDataRef.current[old.user_id];
-          } else {
-            const row = payload.new as any;
-            if (row && row.user_id) {
-              presenceDataRef.current[row.user_id] = {
-                name: row.name,
-                ipAddress: row.ip_address,
-                lastSeen: new Date(row.last_seen).getTime(),
-              };
-            }
-          }
-          applyPresenceFilter();
-        },
-      )
-      .subscribe();
-
-    const presenceFilterInterval = setInterval(applyPresenceFilter, 60000);
-
     return () => {
-      clearInterval(interval);
-      clearInterval(presenceFilterInterval);
+      active = false;
+      void presenceChannel.untrack().catch(() => {});
       supabase.removeChannel(presenceChannel);
     };
   }, [isEntered, userId]);
@@ -615,11 +597,22 @@ const App: React.FC = () => {
         historyByChannel[row.channel_id].push(record);
       });
       historyCacheRef.current = historyByChannel;
+      historyLoadedAtRef.current = Date.now();
       setChannels((prev) => prev.map((ch) => ({ ...ch, history: historyByChannel[ch.id] || [] })));
     }, 15000).catch(() => {
       // Retain the last successful history on failure; never replace it with [].
     });
   }, []);
+
+  const ensureHistoryLoaded = useCallback(async () => {
+    if (
+      historyLoadedAtRef.current > 0 &&
+      Date.now() - historyLoadedAtRef.current < 180000
+    ) {
+      return;
+    }
+    await refreshHistory();
+  }, [refreshHistory]);
 
   // Independent, bounded reads; successful sections render immediately.
   const fetchData = useCallback(async () => {
@@ -666,8 +659,7 @@ const App: React.FC = () => {
           (b.ip_address && (b.ip_address === checkIp || b.ip_address === detectedIp)));
         setIsBanned(isMeBanned);
       });
-      // History is not a prerequisite for cloud readiness or announcements.
-      void refreshHistory();
+      // History is loaded lazily when viewing history stats or channel history to reduce DB I/O.
       await Promise.all([globalRead, channelsRead, securityRead]);
       if (isCurrent(snapshotSignal)) setIsSyncing(false);
     }, 16000).catch(() => {
@@ -748,13 +740,6 @@ const App: React.FC = () => {
           }
         },
       )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "kill_history" },
-        () => {
-          refreshHistory();
-        },
-      )
       .subscribe((status) => {
         console.log(`[Realtime Data] 訂閱狀態: ${status}`);
         if (status === "CHANNEL_ERROR") {
@@ -764,28 +749,7 @@ const App: React.FC = () => {
         }
       });
 
-    // 通道 2: 全域狀態同步 (獨立出來，避免影響核心功能)
-    const globalChannel = supabase
-      .channel("global_sync")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "global_state" },
-        (payload) => {
-          const g = (payload.new || payload.old) as any;
-          if (!g || g.id !== "main") return;
-
-          if (g.notice !== undefined) setNotice(g.notice || "");
-          if (g.certified_users !== undefined)
-            setCertifiedUsers(g.certified_users || []);
-          if (g.banned_users !== undefined)
-            setBannedUsers(g.banned_users || []);
-        },
-      )
-      .subscribe((status) => {
-        console.log(`[Realtime Global] 訂閱狀態: ${status}`);
-      });
-
-    // 通道 3: 黑名單同步
+    // 通道 2: 黑名單同步
     const banChannel = supabase
       .channel("bans_sync")
       .on(
@@ -812,7 +776,6 @@ const App: React.FC = () => {
 
     return () => {
       supabase.removeChannel(dataChannel);
-      supabase.removeChannel(globalChannel);
       supabase.removeChannel(banChannel);
     };
   }, [isEntered, refreshHistory]);
@@ -1566,8 +1529,6 @@ const App: React.FC = () => {
             certified_users: newCertList,
           })
           .eq("id", "main"),
-        // 封鎖時立即從在線名單中移除
-        supabase.from("presence").delete().eq("user_id", name),
       ]);
 
       const error = results.find((r) => r.error);
@@ -1587,9 +1548,6 @@ const App: React.FC = () => {
 
   // ── UI ────────────────────────────────────────────────────────────────────
   const handleLogout = async () => {
-    try {
-      await supabase.from("presence").delete().eq("user_id", userId);
-    } catch (_) {}
     localStorage.removeItem("bns_user_id");
     window.location.reload();
   };
@@ -1786,7 +1744,10 @@ const App: React.FC = () => {
                 )}
               </div>
               <button
-                onClick={() => setShowStats(true)}
+                onClick={() => {
+                  setShowStats(true);
+                  void ensureHistoryLoaded();
+                }}
                 className="p-2 md:p-3 rounded-2xl shadow-md transition-all border-2 bg-white dark:bg-zinc-800 text-[#8FA6AC] border-gray-100 dark:border-zinc-700"
                 title="歷史數據統計"
               >
@@ -2014,6 +1975,7 @@ const App: React.FC = () => {
                       /* Single audio owner: API for 1-3, Worker for others. */
                     }}
                     onUpdateTimeInaccuracy={updateTimeInaccuracy}
+                    onOpenHistory={() => void ensureHistoryLoaded()}
                     now={now}
                   />
                 ))}
@@ -2048,6 +2010,7 @@ const App: React.FC = () => {
                             /* Single audio owner: API for 1-3, Worker for others. */
                           }}
                           onUpdateTimeInaccuracy={updateTimeInaccuracy}
+                          onOpenHistory={() => void ensureHistoryLoaded()}
                           onDelete={() => handleDeleteChannel(ch.id)}
                           now={now}
                         />
