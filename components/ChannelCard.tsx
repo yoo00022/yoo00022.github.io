@@ -37,6 +37,7 @@ interface Props {
   onWindowAlert: () => void;
   onBossAlert: (id: number) => void;
   onUpdateTimeInaccuracy: (id: number, isInaccurate: boolean) => void;
+  onOpenHistory?: () => void;
   onDelete?: () => void;
   now: number;
 }
@@ -54,6 +55,7 @@ const ChannelCard: React.FC<Props> = ({
   onWindowAlert,
   onBossAlert,
   onUpdateTimeInaccuracy,
+  onOpenHistory,
   onDelete,
   now,
 }) => {
@@ -361,7 +363,11 @@ const ChannelCard: React.FC<Props> = ({
             </button>
           )}
           <button
-            onClick={() => setShowHistory(!showHistory)}
+            onClick={() => {
+              const next = !showHistory;
+              setShowHistory(next);
+              if (next) onOpenHistory?.();
+            }}
             className={`p-3 rounded-xl border-2 shadow-sm transition-all ${showHistory ? "bg-[#8FA6AC] text-white border-[#8FA6AC]" : "bg-white dark:bg-zinc-800 text-gray-300 hover:text-[#8FA6AC] dark:border-zinc-700"}`}
           >
             <History className="w-5 h-5" />
